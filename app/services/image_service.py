@@ -7,16 +7,28 @@ from fastapi import UploadFile
 
 from app.services.herbal_service import HerbalService
 
+try:
+    import torch
+    from app.ml.cnn_model import PlantCNN, load_checkpoint, prepare_tensor
+except ModuleNotFoundError:  # pragma: no cover - optional runtime dependency
+    torch = None
+    PlantCNN = None
+    load_checkpoint = None
+    prepare_tensor = None
+
 
 class ImageService:
     def __init__(self, herbal_service: HerbalService) -> None:
         self.herbal_service = herbal_service
+        self.model_path = self.herbal_service.dataset_root.parent.parent / "app" / "data" / "models" / "plant_cnn.pt"
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu") if torch else None
+        self.cnn_model, self.class_names = self._load_cnn_model()
         self.class_features = self._build_feature_index()
 
     async def identify(self, file: UploadFile) -> dict:
         image_bytes = await file.read()
         image = Image.open(BytesIO(image_bytes)).convert("RGB")
-        identified = self._identify_by_dataset(image)
+        identified = self._identify(image)
         health = self._assess_health(image)
         plant = self._match_plant(identified["plant_id"], identified["prediction"])
 
@@ -29,6 +41,47 @@ class ImageService:
             "health_confidence": health["confidence"],
             "health_reason": health["reason"],
             "plant": plant,
+        }
+
+    def _identify(self, image: Image.Image) -> dict[str, Any]:
+        cnn_prediction = self._identify_by_cnn(image)
+        if cnn_prediction is not None:
+            return cnn_prediction
+        return self._identify_by_dataset(image)
+
+    def _identify_by_cnn(self, image: Image.Image) -> dict[str, Any] | None:
+        if self.cnn_model is None or not self.class_names:
+            return None
+
+        with torch.no_grad():
+            tensor = prepare_tensor(image).to(self.device)
+            logits = self.cnn_model(tensor)
+            probabilities = torch.softmax(logits, dim=1)[0]
+            top_probabilities, top_indices = torch.topk(probabilities, k=min(4, len(self.class_names)))
+
+        best_index = int(top_indices[0].item())
+        best_probability = float(top_probabilities[0].item())
+        best_name = self.class_names[best_index]
+        plant_matches = self.herbal_service.search(best_name)
+        plant_id = plant_matches[0]["id"] if plant_matches else None
+
+        alternatives = []
+        for probability, index in zip(top_probabilities[1:], top_indices[1:]):
+            label = self.class_names[int(index.item())]
+            match = self.herbal_service.search(label)
+            alternatives.append(
+                {
+                    "plant_id": match[0]["id"] if match else None,
+                    "name": label,
+                    "score": round(1 - float(probability.item()), 4),
+                }
+            )
+
+        return {
+            "prediction": best_name,
+            "plant_id": plant_id,
+            "confidence": round(best_probability, 2),
+            "alternatives": alternatives,
         }
 
     def _identify_by_dataset(self, image: Image.Image) -> dict[str, Any]:
@@ -216,3 +269,19 @@ class ImageService:
             "confidence": round(min(0.94, 0.56 + max(stress_ratio, shadow_ratio)), 2),
             "reason": reason,
         }
+
+    def _load_cnn_model(self) -> tuple[Any, list[str]]:
+        if torch is None or PlantCNN is None or load_checkpoint is None or prepare_tensor is None:
+            return None, []
+        if not self.model_path.exists() or self.device is None:
+            return None, []
+
+        checkpoint = load_checkpoint(self.model_path, self.device)
+        class_names = checkpoint.get("class_names", [])
+        if not class_names:
+            return None, []
+
+        model = PlantCNN(num_classes=len(class_names)).to(self.device)
+        model.load_state_dict(checkpoint["model_state_dict"])
+        model.eval()
+        return model, list(class_names)

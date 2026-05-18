@@ -2,3 +2,5 @@ fastapi==0.115.8
 uvicorn==0.34.0
 python-multipart==0.0.20
 Pillow==11.2.1
+torch>=2.9,<2.13
+torchvision>=0.24,<0.28
